@@ -29,6 +29,18 @@ developer's provisioning profile: it will not authorize your Apple TV or your si
 
 The disc image remains in Dusklight's private Apple TV app container.
 
+## Increased memory on supported Apple TV models
+
+The tvOS build adjusts its replacement-texture cache from the process memory allowance and current
+headroom. It retains the conservative cache limit on devices with the standard allowance and can
+retain up to 3 GiB on devices granted more memory. The texture quality settings and pack content
+are unaffected. If memory headroom falls, the cache evicts least-recently-used textures.
+
+To request the higher limit, enable Increased Memory Limit for your tvOS App ID in the Apple
+Developer portal, regenerate its provisioning profile, and sign with
+`com.apple.developer.kernel.increased-memory-limit` set to `true`. The unsigned IPA has to be
+signed with your own profile. The app works with the standard limit if the entitlement is absent.
+
 ## Texture replacements
 
 In Dusklight's rendering settings, enable texture replacements and start the Apple TV texture

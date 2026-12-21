@@ -1,0 +1,142 @@
+diff --git a/lib/gfx/dds_io.cpp b/lib/gfx/dds_io.cpp
+index 810c79e..37e1194 100644
+--- a/lib/gfx/dds_io.cpp
++++ b/lib/gfx/dds_io.cpp
+@@ -266,14 +266,18 @@ std::optional<uint32_t> mip_tail_start(const ParsedDDS& dds, uint32_t maxDimensi
+   if (maxDimension == 0) {
+     return std::nullopt;
+   }
++  std::optional<uint32_t> alignedMip;
+   for (uint32_t mip = 0; mip < dds.mips; ++mip) {
+     const uint32_t width = std::max(dds.width >> mip, 1u);
+     const uint32_t height = std::max(dds.height >> mip, 1u);
+-    if (width <= maxDimension && height <= maxDimension) {
+-      return mip;
++    // A sliced mip becomes a new texture's base level. Compressed base levels
++    // must be block aligned, even though an existing texture's mip tail need not be.
++    if (is_block_aligned(dds.format, width, height)) alignedMip = mip;
++    if (width <= maxDimension && height <= maxDimension && alignedMip.has_value()) {
++      return alignedMip;
+     }
+   }
+-  return std::nullopt;
++  return alignedMip;
+ }
+
+ struct MipTailLayout {
+diff --git a/lib/gfx/texture_replacement.cpp b/lib/gfx/texture_replacement.cpp
+index 03dda46..94e7667 100644
+--- a/lib/gfx/texture_replacement.cpp
++++ b/lib/gfx/texture_replacement.cpp
+@@ -18,6 +18,15 @@
+ #include <absl/container/flat_hash_set.h>
+ #include <absl/hash/hash.h>
+
++#if defined(__APPLE__)
++#include <TargetConditionals.h>
++#if TARGET_OS_TV
++#include "tvos_texture_budget.hpp"
++#include <mach/mach.h>
++#include <os/proc.h>
++#endif
++#endif
++
+ #include <algorithm>
+ #include <array>
+ #include <charconv>
+@@ -42,7 +51,12 @@ namespace aurora::texture {
+ namespace {
+ constexpr Module Log{"aurora::texture"};
+
+-constexpr uint64_t kReplacementCacheBudgetBytes = 4294967296; // 4GB
++#if defined(__APPLE__) && TARGET_OS_TV
++// Sample the real process budget, including the optional increased-memory entitlement.
++uint64_t s_replacementCacheBudgetBytes = fallbackTextureBudget;
++#else
++constexpr uint64_t s_replacementCacheBudgetBytes = 4ull * 1024 * 1024 * 1024;
++#endif
+ constexpr uint64_t kReplacementWildcardTextureHash = kWildcardTextureHash;
+ constexpr uint64_t kReplacementWildcardTlutHash = kWildcardTlutHash;
+
+@@ -1034,7 +1048,7 @@ void touch_cached_replacement(decltype(s_cacheByKey)::iterator it) noexcept {
+ }
+
+ void evict_replacement_cache_if_needed() noexcept {
+-  while (s_replacementCacheBytes > kReplacementCacheBudgetBytes && !s_replacementLru.empty()) {
++  while (s_replacementCacheBytes > s_replacementCacheBudgetBytes && !s_replacementLru.empty()) {
+     const auto key = s_replacementLru.back();
+     const auto cache = s_cacheByKey.find(key);
+     const uint64_t id = cache == s_cacheByKey.end() ? 0 : cache->second.id;
+@@ -1046,6 +1060,30 @@ void evict_replacement_cache_if_needed() noexcept {
+   }
+ }
+
++#if defined(__APPLE__) && TARGET_OS_TV
++void refresh_tvos_texture_budget_locked() noexcept {
++  static auto nextSample = std::chrono::steady_clock::time_point{};
++  static uint64_t lastLoggedBudget = 0;
++  const auto now = std::chrono::steady_clock::now();
++  if (now < nextSample) return;
++  nextSample = now + std::chrono::milliseconds(500);
++
++  task_vm_info_data_t info{};
++  mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
++  if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&info), &count) != KERN_SUCCESS) return;
++  const uint64_t headroom = os_proc_available_memory();
++  const uint64_t allowance = static_cast<uint64_t>(info.phys_footprint) + headroom;
++  const uint64_t budget = tvos_texture_budget(allowance, headroom, s_replacementCacheBytes);
++  s_replacementCacheBudgetBytes = budget;
++  if (lastLoggedBudget == 0 || budget != lastLoggedBudget) {
++    Log.info("tvOS replacement texture cache: budget {} MiB, resident {} MiB, process allowance {} MiB, headroom {} MiB",
++             budget / MiB, s_replacementCacheBytes / MiB, allowance / MiB, headroom / MiB);
++    lastLoggedBudget = budget;
++  }
++  evict_replacement_cache_if_needed();
++}
++#endif
++
+ void cache_replacement_locked(const ReplacementKey& key, uint64_t id, gfx::TextureHandle handle, Tier tier) noexcept {
+   erase_cache_locked(key);
+   if (!handle) {
+@@ -1711,6 +1749,12 @@ StreamingStats process_streaming() noexcept {
+     return {};
+   }
+
++#if defined(__APPLE__) && TARGET_OS_TV
++  {
++    std::lock_guard lock{s_registryMutex};
++    refresh_tvos_texture_budget_locked();
++  }
++#endif
+   std::vector<LoadCompletion> thumbnails;
+   {
+     std::lock_guard lock{s_jobMutex};
+diff --git a/lib/gfx/tvos_texture_budget.hpp b/lib/gfx/tvos_texture_budget.hpp
+new file mode 100644
+index 0000000..6b8dc99
+--- /dev/null
++++ b/lib/gfx/tvos_texture_budget.hpp
+@@ -0,0 +1,23 @@
++#pragma once
++#include <algorithm>
++#include <cstdint>
++
++namespace aurora::texture {
++constexpr uint64_t MiB = 1024ull * 1024ull;
++constexpr uint64_t fallbackTextureBudget = 512 * MiB;
++
++// The cache may retain only part of the process's actual allowance. Leave room
++// for the scene, render targets, and transient texture upload allocations.
++constexpr uint64_t tvos_texture_budget(uint64_t allowance, uint64_t headroom, uint64_t retained) noexcept {
++  const bool increased = allowance >= 3 * 1024 * MiB;
++  const uint64_t ceiling = increased ? std::min(3 * 1024 * MiB, allowance / 2) : fallbackTextureBudget;
++  const uint64_t reserve = increased ? 768 * MiB : 384 * MiB;
++  const uint64_t minimum = 128 * MiB;
++  const uint64_t retainedBound = std::min(retained, ceiling);
++  const uint64_t availableBound = std::min(headroom, ceiling + reserve);
++  const uint64_t combined = retainedBound + availableBound;
++  const uint64_t target = combined > reserve ? combined - reserve : 0;
++  // Quantize in 64 MiB increments to avoid churn when the system budget fluctuates.
++  return std::clamp((target / (64 * MiB)) * (64 * MiB), minimum, ceiling);
++}
++} // namespace aurora::texture

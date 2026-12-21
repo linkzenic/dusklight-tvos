@@ -12,5 +12,6 @@
     </array>
     <key>com.apple.developer.icloud-container-environment</key>
     <string>@DUSK_ICLOUD_CONTAINER_ENVIRONMENT@</string>
+@DUSK_TVOS_MEMORY_ENTITLEMENT@
 </dict>
 </plist>

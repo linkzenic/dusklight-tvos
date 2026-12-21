@@ -1,4 +1,5 @@
 #import "ICloudSaveSync.h"
+#include "DuskQuestCardMerge.hpp"
 
 #import <CloudKit/CloudKit.h>
 #import <Foundation/Foundation.h>
@@ -339,16 +340,53 @@ CKRecord* FetchCloudRecord() {
     return result;
 }
 
+bool BuildMergedSnapshot(const std::filesystem::path& source,
+                         const std::filesystem::path& destination,
+                         const dusk::quest_card::Bytes& card) {
+    constexpr const char* normalPath = "USA/Card A/01-GZ2E-gczelda2.gci";
+    mz_zip_archive input{}, output{};
+    if (!mz_zip_reader_init_file(&input, source.string().c_str(), 0)) return false;
+    if (!mz_zip_writer_init_file(&output, destination.string().c_str(), 0)) {
+        mz_zip_reader_end(&input);
+        return false;
+    }
+    bool success = true;
+    for (mz_uint index = 0; success && index < mz_zip_reader_get_num_files(&input); ++index) {
+        mz_zip_archive_file_stat stat{};
+        if (!mz_zip_reader_file_stat(&input, index, &stat) ||
+            !IsSaveRelativePath(std::filesystem::u8path(stat.m_filename)) ||
+            ((stat.m_external_attr >> 16) & 0170000) == 0120000) {
+            success = false;
+            break;
+        }
+        if (strcmp(stat.m_filename, normalPath) == 0) continue;
+        success = mz_zip_writer_add_from_zip_reader(&output, &input, index);
+    }
+    if (success) success = mz_zip_writer_add_mem(&output, normalPath, card.data(), card.size(), MZ_BEST_SPEED);
+    if (success) success = mz_zip_writer_finalize_archive(&output);
+    mz_zip_writer_end(&output);
+    mz_zip_reader_end(&input);
+    if (!success) {
+        std::error_code ec;
+        std::filesystem::remove(destination, ec);
+    }
+    return success;
+}
+
 bool UploadLocalSnapshot(const std::filesystem::path& root,
                          NSDate* modifiedAt,
-                         CKRecord* existingRecord) {
+                         CKRecord* existingRecord,
+                         const dusk::quest_card::Bytes* mergedCard = nullptr) {
     const auto temporary =
         std::filesystem::path{NSTemporaryDirectory().UTF8String} /
         (std::string{"dusklight-saves-"} +
          NSUUID.UUID.UUIDString.UTF8String + ".zip");
     std::string buildError;
-    if (!BuildSnapshot(root, temporary, buildError)) {
-        WriteStatus([NSString stringWithUTF8String:buildError.c_str()]);
+    CKAsset* previousAsset = existingRecord[kContentsField];
+    bool built = mergedCard ? (previousAsset.fileURL != nil && BuildMergedSnapshot(previousAsset.fileURL.path.UTF8String, temporary, *mergedCard))
+                            : BuildSnapshot(root, temporary, buildError);
+    if (!built) {
+        WriteStatus(mergedCard ? @"The merged quest card could not be staged for iCloud." : [NSString stringWithUTF8String:buildError.c_str()]);
         return false;
     }
 
@@ -385,6 +423,72 @@ bool UploadLocalSnapshot(const std::filesystem::path& root,
     return true;
 }
 
+// Return true when the normal USA card was handled. Other regions keep the existing bundle sync.
+bool ReconcileNormalQuestCard(const std::filesystem::path& root, CKRecord* cloudRecord,
+                             CKAsset* asset, NSDate* cloudDate, bool applyCloudDownloads) {
+    constexpr const char* normalPath = "USA/Card A/01-GZ2E-gczelda2.gci";
+    const auto localPath = root / normalPath;
+    NSString* path = [NSString stringWithUTF8String:localPath.string().c_str()];
+    NSData* localData = [NSData dataWithContentsOfFile:path];
+    if (!localData) return false;
+    if (localData.length != dusk::quest_card::CardSize) {
+        WriteStatus(@"Local quest card is incomplete. Sync will retry.");
+        return true;
+    }
+    mz_zip_archive zip{};
+    if (!mz_zip_reader_init_file(&zip, asset.fileURL.path.UTF8String, 0)) {
+        WriteStatus(@"Could not read the iCloud quest card. Sync will retry.");
+        return true;
+    }
+    const int index = mz_zip_reader_locate_file(&zip, normalPath, nullptr, MZ_ZIP_FLAG_CASE_SENSITIVE);
+    if (index < 0) { mz_zip_reader_end(&zip); return false; }
+    dusk::quest_card::Bytes remote(dusk::quest_card::CardSize);
+    mz_zip_archive_file_stat stat{};
+    const bool extracted = mz_zip_reader_file_stat(&zip, index, &stat) && stat.m_uncomp_size == remote.size() &&
+        mz_zip_reader_extract_to_mem(&zip, index, remote.data(), remote.size(), 0);
+    mz_zip_reader_end(&zip);
+    const auto* data = static_cast<const uint8_t*>(localData.bytes);
+    dusk::quest_card::Bytes local(data, data + localData.length), merged;
+    if (!extracted || !dusk::quest_card::merge(local, remote, merged)) {
+        WriteStatus(@"Quest card is incomplete or has conflicting slot timestamps. Both copies will be preserved.");
+        return true;
+    }
+    if (local == remote) return false;
+    const bool updateLocal = local != merged;
+    const bool updateCloud = remote != merged;
+    if (updateCloud) {
+        // Save the merged record first, using the fetched change tag to detect concurrent writes.
+        if (!UploadLocalSnapshot(root, NSDate.date, cloudRecord, &merged)) return true;
+    }
+    if (updateLocal && applyCloudDownloads) {
+        NSData* current = [NSData dataWithContentsOfFile:path];
+        if (![current isEqualToData:localData]) {
+            WriteStatus(@"Local quest card changed during sync. It will retry.");
+            return true;
+        }
+        const auto backup = root / "icloud_conflicts" / std::to_string(std::chrono::system_clock::now().time_since_epoch().count()) / normalPath;
+        std::error_code ec;
+        std::filesystem::create_directories(backup.parent_path(), ec);
+        if (ec || !std::filesystem::copy_file(localPath, backup, ec)) {
+            WriteStatus(@"Could not preserve the existing quest card. Sync will retry.");
+            return true;
+        }
+        NSData* replacement = [NSData dataWithBytes:merged.data() length:merged.size()];
+        if (![replacement writeToFile:path options:NSDataWritingAtomic error:nil] ||
+            ![[NSData dataWithContentsOfFile:path] isEqualToData:replacement]) {
+            WriteStatus(@"Could not commit the merged quest card. Sync will retry.");
+            return true;
+        }
+        [NSFileManager.defaultManager setAttributes:@{NSFileModificationDate: updateCloud ? NSDate.date : cloudDate} ofItemAtPath:path error:nil];
+        WriteStatus(@"Merged all three quest slots from iCloud.");
+    } else if (updateLocal) {
+        WriteStatus(@"Newer quest slots are available. Restart Dusklight to load them safely.");
+    } else {
+        WriteStatus(@"All three quest slots are synchronized with iCloud.");
+    }
+    return true;
+}
+
 void Reconcile(bool applyCloudDownloads) {
     NSString* rootString = DataDirectory();
     if (rootString.length == 0 || !WaitForAccount()) {
@@ -410,6 +514,7 @@ void Reconcile(bool applyCloudDownloads) {
         WriteStatus(@"The iCloud save record is incomplete.");
         return;
     }
+    if (ReconcileNormalQuestCard(root, cloudRecord, asset, cloudDate, applyCloudDownloads)) return;
     if (localDate == nil || [cloudDate compare:localDate] == NSOrderedDescending) {
         if (!applyCloudDownloads) {
             WriteStatus(@"A newer iCloud save is available. Restart Dusklight to load it safely.");

@@ -38,7 +38,12 @@ jobs:
           cmake --preset x-tvos-ci
           -DDUSK_APPLE_CODE_SIGNING=OFF
           -DDUSK_ENABLE_CODE_MODS=ON
-          -DDUSK_UPSTREAM_VERSION_OVERRIDE=v2.0.1
+          -DDUSK_UPSTREAM_VERSION_OVERRIDE=v2.0.4-2
+
+      - name: Test adaptive texture cache policy
+        run: |
+          clang++ -std=c++17 -I extern/aurora/lib/gfx platforms/tvos/tests/texture_budget_test.cpp -o build/texture-budget-test
+          build/texture-budget-test
 
       - name: Build
         run: cmake --build --preset x-tvos-ci

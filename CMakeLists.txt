@@ -109,6 +109,21 @@ set(AURORA_ENABLE_DVD ON CACHE BOOL "Enable DVD API support" FORCE)
 set(AURORA_ENABLE_CARD ON CACHE BOOL "Enable CARD API support" FORCE)
 set(AURORA_ENABLE_THP ON CACHE BOOL "Enable THP decoder" FORCE)
 set(AURORA_ENABLE_RMLUI ON CACHE BOOL "Enable RmlUi UI support" FORCE)
+if (TVOS)
+    find_package(Git REQUIRED)
+    set(_aurora_tvos_patch "${CMAKE_CURRENT_SOURCE_DIR}/platforms/tvos/aurora-texture-cache.patch")
+    execute_process(COMMAND "${GIT_EXECUTABLE}" apply --reverse --check "${_aurora_tvos_patch}"
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/extern/aurora"
+        RESULT_VARIABLE _aurora_patch_applied OUTPUT_QUIET ERROR_QUIET)
+    if (NOT _aurora_patch_applied EQUAL 0)
+        execute_process(COMMAND "${GIT_EXECUTABLE}" apply --check "${_aurora_tvos_patch}"
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/extern/aurora"
+            COMMAND_ERROR_IS_FATAL ANY)
+        execute_process(COMMAND "${GIT_EXECUTABLE}" apply "${_aurora_tvos_patch}"
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/extern/aurora"
+            COMMAND_ERROR_IS_FATAL ANY)
+    endif ()
+endif ()
 add_subdirectory(extern/aurora EXCLUDE_FROM_ALL)
 target_compile_definitions(aurora_mtx PRIVATE MTX_USE_PS=1)
 
@@ -625,6 +640,13 @@ if (APPLE)
             CACHE STRING "Shared CloudKit container for Dusklight Apple platforms")
         set(DUSK_ICLOUD_CONTAINER_ENVIRONMENT "Development"
             CACHE STRING "CloudKit environment requested by signed Apple builds")
+        set(DUSK_TVOS_MEMORY_ENTITLEMENT "")
+        if (TVOS)
+            option(DUSK_TVOS_INCREASED_MEMORY "Request the increased memory limit when signing for Apple TV" ON)
+            if (DUSK_TVOS_INCREASED_MEMORY)
+                set(DUSK_TVOS_MEMORY_ENTITLEMENT "    <key>com.apple.developer.kernel.increased-memory-limit</key>\n    <true/>")
+            endif ()
+        endif ()
         set(DUSK_ENTITLEMENTS
             ${CMAKE_CURRENT_BINARY_DIR}/Dusklight.entitlements)
         configure_file(
